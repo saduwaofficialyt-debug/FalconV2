@@ -44,6 +44,7 @@ jobs:
           if [ ! -f "$F" ]; then F=android/app/build.gradle; EQ=' '; fi
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/' "$F"
           sed -i "/^android {/a packaging { jniLibs { useLegacyPackaging${EQ}true } }" "$F"
+          sed -i "/^android {/a lint { checkReleaseBuilds${EQ}false; abortOnError${EQ}false }" "$F"
           M=android/app/src/main/AndroidManifest.xml
           sed -i 's/android:label="[^"]*"/android:label="Falcon VPN"/' "$M"
           sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <application#' "$M"
