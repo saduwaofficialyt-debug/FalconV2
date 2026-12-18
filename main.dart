@@ -27,6 +27,7 @@ class C {
   static const muted = Color(0xFF8CA3C7);
   static const ok = Color(0xFF2EE6A6);
   static const err = Color(0xFFFF5C7A);
+  static const warn = Color(0xFFFFB84D);
 }
 
 Color al(Color c, double o) => c.withValues(alpha: o);
@@ -199,6 +200,24 @@ class PrimaryButton extends StatelessWidget {
   }
 }
 
+String linkSummary(String link) {
+  try {
+    final scheme = link.split('://').first;
+    if (scheme == 'vmess') {
+      final raw = link.substring(8).split('#').first;
+      final j = jsonDecode(utf8.decode(base64.decode(base64.normalize(raw)))) as Map;
+      return 'vmess net=${j['net']} tls=${j['tls']} type=${j['type']} port=${j['port']}';
+    }
+    final u = Uri.parse(link);
+    final q = u.queryParameters;
+    const keys = ['type', 'security', 'flow', 'fp', 'alpn', 'mode', 'headerType', 'encryption'];
+    final parts = keys.where((k) => (q[k] ?? '').isNotEmpty).map((k) => '$k=${q[k]}').join(' ');
+    return '$scheme port=${u.hasPort ? u.port : '-'} $parts';
+  } catch (_) {
+    return 'unreadable link';
+  }
+}
+
 // ============================================================ models
 
 class ConfigItem {
@@ -368,26 +387,96 @@ class Vpn extends ChangeNotifier {
   final Map<String, int> delays = {};
   final List<SpeedResult> tests = [];
   Timer? _timeout;
+  Timer? _watch;
+  Timer? _tick;
+  DateTime? _since;
+  DateTime? _startedAt;
+  String rawState = '-';
+  DateTime? lastEvent;
+  String? coreVersion;
+  int? probeMs; // null = not tested, -1 = failed
+  bool probing = false;
 
   bool get connected => state == 'CONNECTED';
   bool get connecting => state == 'CONNECTING';
+  bool? get internetOk => probeMs == null ? null : probeMs! >= 0;
+
+  String get shownDuration {
+    if (duration.isNotEmpty && duration != '00:00:00' && duration != '0') return duration;
+    final s = _since;
+    if (s == null) return '00:00:00';
+    final d = DateTime.now().difference(s);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(d.inHours)}:${two(d.inMinutes % 60)}:${two(d.inSeconds % 60)}';
+  }
+
+  void refresh() => notifyListeners();
+
+  void _startWatch() {
+    if (_watch != null && _watch!.isActive) return;
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (connected || connecting) notifyListeners();
+    });
+    _watch = Timer.periodic(const Duration(seconds: 5), (_) => probe());
+    probe();
+  }
+
+  void _stopWatch() {
+    _watch?.cancel();
+    _tick?.cancel();
+    _since = null;
+    probeMs = null;
+  }
+
+  /// Real check: can this app reach the internet through the tunnel?
+  Future<void> probe() async {
+    if (!(connected || connecting) || probing) return;
+    probing = true;
+    final sw = Stopwatch()..start();
+    var r = -1;
+    try {
+      final resp = await http
+          .get(Uri.parse('https://www.gstatic.com/generate_204'))
+          .timeout(const Duration(seconds: 6));
+      if (resp.statusCode == 204 || resp.statusCode == 200) r = sw.elapsedMilliseconds;
+    } catch (_) {}
+    probing = false;
+    if (!(connected || connecting)) return;
+    probeMs = r;
+    if (r >= 0 && connecting) {
+      // Traffic really flows, so treat it as connected even if the status event is late.
+      state = 'CONNECTED';
+      _since ??= DateTime.now();
+      _timeout?.cancel();
+      lastError = null;
+    }
+    notifyListeners();
+  }
   ConfigItem? get current => (selected >= 0 && selected < configs.length) ? configs[selected] : null;
 
   Future<void> init() async {
     try {
       v2ray = FlutterV2ray(onStatusChanged: (s) {
         final st = s.state.toString().toUpperCase();
+        rawState = s.state.toString();
+        lastEvent = DateTime.now();
         if (st.contains('CONNECTED') && !st.contains('DIS')) {
           state = 'CONNECTED';
+          _since ??= DateTime.now();
           _timeout?.cancel();
           lastError = null;
+          _startWatch();
         } else if (st.contains('CONNECTING')) {
           state = 'CONNECTING';
         } else if (st.contains('DISCONNECT')) {
-          state = 'DISCONNECTED';
-          _timeout?.cancel();
-          downSpeed = 0;
-          upSpeed = 0;
+          final recent = _startedAt != null && DateTime.now().difference(_startedAt!).inSeconds < 15;
+          if (!(connecting && recent)) {
+            state = 'DISCONNECTED';
+            _timeout?.cancel();
+            _stopWatch();
+            downSpeed = 0;
+            upSpeed = 0;
+          }
         }
         duration = s.duration.toString();
         downSpeed = int.tryParse(s.downloadSpeed.toString()) ?? 0;
@@ -396,7 +485,13 @@ class Vpn extends ChangeNotifier {
         upTotal = int.tryParse(s.upload.toString()) ?? 0;
         notifyListeners();
       });
-      await v2ray.initializeV2Ray();
+      await v2ray.initializeV2Ray(
+        notificationIconResourceType: 'drawable',
+        notificationIconResourceName: 'ic_stat_falcon',
+      );
+      try {
+        coreVersion = (await (v2ray as dynamic).getCoreVersion()).toString();
+      } catch (_) {}
       ready = true;
     } catch (e) {
       initError = e.toString();
@@ -505,6 +600,7 @@ class Vpn extends ChangeNotifier {
     }
     if (connected || connecting) {
       _timeout?.cancel();
+      _stopWatch();
       try {
         await Future.sync(() => v2ray.stopV2Ray());
       } catch (_) {}
@@ -517,17 +613,20 @@ class Vpn extends ChangeNotifier {
       final granted = await v2ray.requestPermission();
       if (!granted) return 'VPN permission was denied. Allow it to connect.';
       final p = FlutterV2ray.parseFromURL(c.link);
+      _startedAt = DateTime.now();
       _setState('CONNECTING');
       await Future.sync(() => v2ray.startV2Ray(
             remark: p.remark,
             config: p.getFullConfiguration(),
             proxyOnly: false,
           ));
+      _startWatch();
       _timeout?.cancel();
-      _timeout = Timer(const Duration(seconds: 25), () {
+      _timeout = Timer(const Duration(seconds: 30), () {
         if (state == 'CONNECTING') {
           Future.sync(() => v2ray.stopV2Ray());
-          lastError = 'Connection timed out. Check that the server is online and the link is correct.';
+          _stopWatch();
+          lastError = 'Could not establish a working connection. Open Connection details to see why.';
           _setState('DISCONNECTED');
         }
       });
@@ -859,8 +958,28 @@ class Shell extends StatefulWidget {
   State<Shell> createState() => _ShellState();
 }
 
-class _ShellState extends State<Shell> {
+class _ShellState extends State<Shell> with WidgetsBindingObserver {
   int tab = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      Vpn.i.refresh();
+      Vpn.i.probe();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -986,10 +1105,17 @@ class _HomeTabState extends State<HomeTab> with SingleTickerProviderStateMixin {
   @override
   Widget build(BuildContext context) {
     final v = Vpn.i;
-    final col = v.connected ? C.cyan : (v.connecting ? C.blue : C.muted);
-    final label = v.connected ? 'Connected' : (v.connecting ? 'Connecting…' : 'Disconnected');
+    final noNet = v.connected && v.internetOk == false;
+    final col = noNet ? C.warn : (v.connected ? C.cyan : (v.connecting ? C.blue : C.muted));
+    final label = noNet
+        ? 'Connected · No internet'
+        : (v.connected ? 'Connected' : (v.connecting ? 'Connecting…' : 'Disconnected'));
     final cur = v.current;
-    return Padding(
+    return LayoutBuilder(builder: (context, box) => SingleChildScrollView(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(minHeight: box.maxHeight),
+        child: IntrinsicHeight(
+      child: Padding(
       padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
       child: Column(children: [
         Row(children: [
@@ -1009,7 +1135,7 @@ class _HomeTabState extends State<HomeTab> with SingleTickerProviderStateMixin {
               borderRadius: BorderRadius.circular(20),
               border: Border.all(color: al(col, .5)),
             ),
-            child: Text(v.connected ? 'Protected' : 'Not protected',
+            child: Text(noNet ? 'Check connection' : (v.connected ? 'Protected' : 'Not protected'),
                 style: TextStyle(color: col, fontWeight: FontWeight.w600, fontSize: 12.5)),
           ),
         ]),
@@ -1059,11 +1185,37 @@ class _HomeTabState extends State<HomeTab> with SingleTickerProviderStateMixin {
           duration: const Duration(milliseconds: 250),
           child: Text(label,
               key: ValueKey(label),
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: v.connected ? C.cyan : C.text)),
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: noNet ? C.warn : (v.connected ? C.cyan : C.text))),
         ),
         const SizedBox(height: 4),
-        Text(v.connected ? v.duration : 'Tap the button to connect',
+        Text(v.connected ? v.shownDuration : (v.connecting ? 'Checking the tunnel…' : 'Tap the button to connect'),
             style: const TextStyle(color: C.muted, fontSize: 14.5, fontFeatures: [FontFeature.tabularFigures()])),
+        if (v.connected)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Icon(
+                v.internetOk == true
+                    ? Icons.check_circle_rounded
+                    : (v.internetOk == false ? Icons.warning_amber_rounded : Icons.hourglass_top_rounded),
+                size: 16,
+                color: v.internetOk == true ? C.ok : (v.internetOk == false ? C.warn : C.muted),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                v.internetOk == true
+                    ? 'Internet OK · ${v.probeMs} ms'
+                    : (v.internetOk == false ? 'No internet through the tunnel' : 'Checking internet…'),
+                style: TextStyle(
+                    fontSize: 13, color: v.internetOk == false ? C.warn : C.muted),
+              ),
+            ]),
+          ),
+        TextButton.icon(
+          onPressed: () => showDiagnostics(context),
+          icon: const Icon(Icons.info_outline_rounded, size: 18),
+          label: const Text('Connection details'),
+        ),
         AnimatedSize(
           duration: const Duration(milliseconds: 250),
           child: v.lastError == null
@@ -1108,6 +1260,101 @@ class _HomeTabState extends State<HomeTab> with SingleTickerProviderStateMixin {
           ),
         ),
       ]),
+    ),
+      ),
+      ),
+    ));
+  }
+}
+
+// ============================================================ Diagnostics
+
+void showDiagnostics(BuildContext context) {
+  showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: C.surface,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+    builder: (_) => const DiagSheet(),
+  );
+}
+
+class DiagSheet extends StatelessWidget {
+  const DiagSheet({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Vpn.i,
+      builder: (_, __) {
+        final v = Vpn.i;
+        final cur = v.current;
+        String delayText() {
+          final d = cur == null ? null : v.delays[cur.link];
+          if (d == null) return 'not tested';
+          if (d == -2) return 'testing…';
+          return d < 0 ? 'TIMEOUT (server not reachable)' : '$d ms';
+        }
+
+        final probeText = v.probeMs == null ? 'not tested' : (v.probeMs! < 0 ? 'FAILED' : '${v.probeMs} ms');
+        final rows = <(String, String)>[
+          ('Engine', v.ready ? 'ready' : 'failed: ${v.initError}'),
+          ('Core', v.coreVersion ?? 'unknown'),
+          ('State', '${v.state} (last event: ${v.rawState})'),
+          ('Last status event', v.lastEvent == null ? 'never' : '${DateTime.now().difference(v.lastEvent!).inSeconds}s ago'),
+          ('Config', cur == null ? 'none' : linkSummary(cur.link)),
+          ('Server test (core)', delayText()),
+          ('Internet through tunnel', probeText),
+          ('Traffic', 'down ${fmtBytes(v.downTotal)} / up ${fmtBytes(v.upTotal)}'),
+        ];
+        final report = 'Falcon VPN report\n${rows.map((r) => '${r.$1}: ${r.$2}').join('\n')}';
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 16),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Center(
+                child: Container(
+                    width: 40, height: 4, decoration: BoxDecoration(color: C.line, borderRadius: BorderRadius.circular(2))),
+              ),
+              const SizedBox(height: 14),
+              const Text('Connection details', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 12),
+              for (final r in rows)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 9),
+                  child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    SizedBox(width: 130, child: Text(r.$1, style: const TextStyle(color: C.muted, fontSize: 13))),
+                    Expanded(child: Text(r.$2, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600))),
+                  ]),
+                ),
+              const SizedBox(height: 4),
+              const Text(
+                'If "Server test" says TIMEOUT, the server cannot be reached from this network. Check the link, the SIM or data package it was made for, and that no other VPN app is running.',
+                style: TextStyle(color: C.muted, fontSize: 12.5, height: 1.35),
+              ),
+              const SizedBox(height: 14),
+              Row(children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: cur == null ? null : () => v.testDelay(cur),
+                    child: const Text('Test server'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: report));
+                      toast(context, 'Report copied.');
+                    },
+                    child: const Text('Copy report'),
+                  ),
+                ),
+              ]),
+            ]),
+          ),
+        );
+      },
     );
   }
 }
