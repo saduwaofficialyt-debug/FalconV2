@@ -45,6 +45,8 @@ jobs:
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/' "$F"
           sed -i "/^android {/a packaging { jniLibs { useLegacyPackaging${EQ}true } }" "$F"
           sed -i "/^android {/a lint { checkReleaseBuilds${EQ}false; abortOnError${EQ}false }" "$F"
+          mkdir -p android/app/src/main/res/drawable-xxxhdpi
+          cp ic_stat_falcon.png android/app/src/main/res/drawable-xxxhdpi/ic_stat_falcon.png
           M=android/app/src/main/AndroidManifest.xml
           sed -i 's/android:label="[^"]*"/android:label="Falcon VPN"/' "$M"
           sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <application#' "$M"
@@ -55,7 +57,14 @@ jobs:
       - name: Launcher icon
         run: dart run flutter_launcher_icons
 
-      - run: flutter build apk --release --split-per-abi --no-shrink
+      - name: Build APK (retries on network errors)
+        run: |
+          for i in 1 2 3; do
+            flutter build apk --release --split-per-abi --no-shrink && exit 0
+            echo "Build failed, retrying ($i/3)..."
+            sleep 40
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
